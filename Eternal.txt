@@ -1,0 +1,843 @@
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+local CoreGui    = game:GetService("CoreGui")
+local UserInput  = game:GetService("UserInputService")
+local Lighting   = game:GetService("Lighting")
+local HttpService= game:GetService("HttpService")
+local player     = Players.LocalPlayer
+
+local PASSO_CFRAME = 60
+local NG={"gol","goal","goalnet","rede","net","trave","poste","targetgoal"}
+
+local estado = {
+    ativo      = false,
+    nomeBola   = "Nativo",
+    distancia  = 4,
+    usarCFrame = false,
+    conexao    = nil,
+    bolaAtual  = nil,
+    ultimaBusca = 0,
+    silentAtivo  = false,
+    golPos       = nil,
+    forcaCurva   = 0.55,
+    velocidade   = 55,
+    elevacao     = 18,
+    conexaoSilent= nil
+}
+
+local nomesComuns = {
+    "nativo", "ball", "bola", "soccerball", "football", "padrao", "default"
+}
+
+local function ehParteDePersonagem(obj)
+    local ancestral = obj.Parent
+    while ancestral and ancestral ~= Workspace do
+        if ancestral:FindFirstChildOfClass("Humanoid") or Players:GetPlayerFromCharacter(ancestral) then
+            return true
+        end
+        ancestral = ancestral.Parent
+    end
+    return false
+end
+
+-- FUNÇÃO ACHAR BOLA (CORRIGIDA PARA IGNORAR O REACH)
+local function acharBola()
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local posPlayer = hrp.Position
+
+    local melhorCandidata = nil
+    local menorDist = math.huge
+    local TPS_SIZE = Vector3.new(2.5, 2.5, 2.5)
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and not ehParteDePersonagem(obj) then
+            
+            -- FILTRO CRÍTICO: A bola do Reach geralmente é ancorada (Anchored) ou não colide (CanCollide = false)
+            -- A bola real do Maracanã colide e tem física ativa.
+            if not obj.Anchored and obj.CanCollide then
+                local parent = obj.Parent
+                local ignorar = false
+                while parent and parent ~= Workspace do
+                    local nomePai = parent.Name:lower()
+                    if nomePai:find("helixia") or nomePai:find("lobby") or nomePai:find("reach") then
+                        ignorar = true
+                        break
+                    end
+                    parent = parent.Parent
+                end
+
+                if not ignorar then
+                    local dist = (obj.Position - posPlayer).Magnitude
+                    if dist <= 400 then
+                        local nome = obj.Name:lower()
+                        local isBall = false
+                        
+                        -- Filtro: A bola real do Maracanã tem nome "TPS", tamanho 2.5, e um objeto "Owner"
+                        if obj.Name == "TPS" and obj.Size == TPS_SIZE and obj:FindFirstChild("Owner") ~= nil then
+                            isBall = true
+                        elseif estado.nomeBola ~= "Nativo" and nome == estado.nomeBola:lower() and obj:FindFirstChild("Owner") ~= nil then
+                            isBall = true
+                        elseif estado.nomeBola == "Nativo" then
+                            for _, padrao in ipairs(nomesComuns) do
+                                if nome == padrao and obj:FindFirstChild("Owner") ~= nil then 
+                                    isBall = true; break 
+                                end
+                            end
+                            
+                            if not isBall and obj:IsA("Part") and obj.Shape == Enum.PartType.Ball then
+                                local s = obj.Size
+                                local maxDim = math.max(s.X, s.Y, s.Z)
+                                local minDim = math.min(s.X, s.Y, s.Z)
+                                -- Tamanho padrão de bola e exige Owner (para não pegar a do reach)
+                                if maxDim >= 1.5 and maxDim <= 6 and (maxDim - minDim) <= 1.2 and obj:FindFirstChild("Owner") ~= nil then
+                                    isBall = true
+                                end
+                            end
+                        end
+
+                        if isBall and dist < menorDist then
+                            menorDist = dist
+                            melhorCandidata = obj
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return melhorCandidata
+end
+
+local function aGol()
+    local b,by=nil,-math.huge
+    for _,o in ipairs(Workspace:GetDescendants()) do
+        if o:IsA("BasePart") then
+            local n=o.Name:lower()
+            for _,p in ipairs(NG) do
+                if n:find(p,1,true) then if o.Position.Y>by then b=o;by=o.Position.Y end; break end
+            end
+        end
+    end
+    return b
+end
+
+-- ==========================================
+-- MÓDULO AVATAR STEALER
+-- ==========================================
+local ava = {}
+do
+	local kinds = { Shirt = true, Pants = true, ShirtGraphic = true, BodyColors = true, CharacterMesh = true, Accessory = true }
+	local mine, worn, looks = {}, {}, {}
+	local cur, face, old, watch
+	local tok = 0
+    ava.chr, ava.hum = nil, nil
+
+	local function strip(o)
+		if not kinds[o.ClassName] or worn[o] then return end
+		mine[o] = o.Parent
+		o.Parent = nil
+	end
+
+	local function undo()
+		if watch then
+			watch:Disconnect()
+			watch = nil
+		end
+		for o in worn do o:Destroy() end
+		for o, p in mine do
+			if p.Parent then o.Parent = p end
+		end
+		if face and face.Parent then face.Texture = old end
+		table.clear(worn)
+		table.clear(mine)
+		face = nil
+	end
+
+	local function uid(n)
+		local q = string.lower(n)
+		for _, p in Players:GetPlayers() do
+			if string.sub(string.lower(p.Name), 1, #q) == q or string.sub(string.lower(p.DisplayName), 1, #q) == q then return p.UserId end
+		end
+		return Players:GetUserIdFromNameAsync(n)
+	end
+
+	local function hat(x, c)
+		local h = x:FindFirstChild("Handle")
+		if not h then return end
+		h.CanCollide, h.CanTouch, h.CanQuery, h.Massless = false, false, false, true
+		local a = h:FindFirstChildOfClass("Attachment")
+		local to = a and c:FindFirstChild(a.Name, true)
+		local w = Instance.new("Weld")
+		w.Name, w.Part0, w.Part1 = HttpService:GenerateGUID(false), h, to and to.Parent or c.Head
+		w.C0, w.C1 = to and a.CFrame or x.AttachmentPoint, to and to.CFrame or CFrame.new(0, 0.5, 0)
+		w.Parent = h
+		x.Parent = c
+	end
+
+	local function dress(c, m)
+		for _, o in c:GetChildren() do strip(o) end
+		watch = c.ChildAdded:Connect(strip)
+		for _, o in m:GetChildren() do
+			if kinds[o.ClassName] then
+				local x = o:Clone()
+				worn[x] = true
+				if x:IsA("Accessory") then hat(x, c) else x.Parent = c end
+			end
+		end
+		local f, head = m:FindFirstChild("face"), c:FindFirstChild("Head")
+		face = f and f:IsA("Decal") and head and head:FindFirstChild("face")
+		if face then face.Texture, old = f.Texture, face.Texture end
+	end
+
+	local function wear(n, my)
+		local id = uid(n)
+		looks[id] = looks[id] or Players:GetCharacterAppearanceAsync(id)
+		if my == tok and ava.chr and ava.hum then dress(ava.chr, looks[id]) end
+	end
+
+	function ava.sync(nome)
+		local want = nome ~= "" and nome or nil
+		if want == cur then return end
+		cur, tok = want, tok + 1
+		undo()
+		if want then task.spawn(xpcall, wear, function(e) warn("Erro avatar: "..tostring(e)) end, want, tok) end
+	end
+
+	function ava.bind()
+		undo()
+		cur = nil
+	end
+end
+
+local function onChar(char)
+    ava.chr = char
+    ava.hum = char:WaitForChild("Humanoid")
+    ava.bind()
+end
+if player.Character then onChar(player.Character) end
+player.CharacterAdded:Connect(onChar)
+
+-- ==========================================
+-- UI
+-- ==========================================
+local guiParent = (gethui and gethui()) or CoreGui
+if guiParent:FindFirstChild("EternalMRL_Hub") then guiParent.EternalMRL_Hub:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "EternalMRL_Hub"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = guiParent
+
+local function toast(texto, corTexto)
+    local antigo = screenGui:FindFirstChild("AvisoToast")
+    if antigo then antigo:Destroy() end
+    local toast = Instance.new("Frame", screenGui)
+    toast.Name = "AvisoToast"
+    toast.Size = UDim2.new(0, 270, 0, 38)
+    toast.Position = UDim2.new(0.5, -135, 0.06, 0)
+    toast.BackgroundColor3 = Color3.fromRGB(22, 10, 10)
+    toast.BorderSizePixel = 0
+    Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 6)
+    local stroke = Instance.new("UIStroke", toast)
+    stroke.Color = corTexto or Color3.fromRGB(200, 45, 45)
+    stroke.Thickness = 1.2
+    local lbl = Instance.new("TextLabel", toast)
+    lbl.Size = UDim2.new(1, -12, 1, 0); lbl.Position = UDim2.new(0, 6, 0, 0)
+    lbl.BackgroundTransparency = 1; lbl.Text = texto
+    lbl.TextColor3 = corTexto or Color3.fromRGB(240, 240, 240)
+    lbl.TextSize = 13; lbl.Font = Enum.Font.GothamBold; lbl.TextWrapped = true
+    task.delay(3.5, function() if toast and toast.Parent then toast:Destroy() end end)
+end
+
+local mainFrame = Instance.new("Frame", screenGui)
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 480, 0, 360)
+mainFrame.Position = UDim2.new(0.5, -240, 0.5, -180)
+mainFrame.BackgroundColor3 = Color3.fromRGB(16, 8, 8)
+mainFrame.BackgroundTransparency = 0.08
+mainFrame.BorderSizePixel = 0
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = Color3.fromRGB(185, 35, 35); mainStroke.Thickness = 1.5
+
+do
+    local dragging, dragInput, dragStart, startPos
+    mainFrame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = mainFrame.Position
+            input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    mainFrame.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end
+    end)
+    UserInput.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+local tituloLbl = Instance.new("TextLabel", mainFrame)
+tituloLbl.Size = UDim2.new(1, -90, 0, 26); tituloLbl.Position = UDim2.new(0, 14, 0, 8)
+tituloLbl.BackgroundTransparency = 1; tituloLbl.Text = "ETERNAL MRL"
+tituloLbl.TextColor3 = Color3.fromRGB(215, 45, 45); tituloLbl.TextSize = 18
+tituloLbl.Font = Enum.Font.GothamBlack; tituloLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local subLbl = Instance.new("TextLabel", mainFrame)
+subLbl.Size = UDim2.new(1, -90, 0, 16); subLbl.Position = UDim2.new(0, 14, 0, 32)
+subLbl.BackgroundTransparency = 1; subLbl.Text = "Seguir Bola • Silent • Skybox • Avatar • Reach"
+subLbl.TextColor3 = Color3.fromRGB(175, 175, 175); subLbl.TextSize = 11
+subLbl.Font = Enum.Font.Gotham; subLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnMinimizar = Instance.new("TextButton", mainFrame)
+btnMinimizar.Size = UDim2.new(0, 28, 0, 24); btnMinimizar.Position = UDim2.new(1, -38, 0, 10)
+btnMinimizar.BackgroundColor3 = Color3.fromRGB(45, 15, 15); btnMinimizar.Text = "-"
+btnMinimizar.TextColor3 = Color3.fromRGB(240, 240, 240); btnMinimizar.TextSize = 16
+btnMinimizar.Font = Enum.Font.GothamBold; btnMinimizar.BorderSizePixel = 0
+Instance.new("UICorner", btnMinimizar).CornerRadius = UDim.new(0, 5)
+
+local btnReabrir = Instance.new("TextButton", screenGui)
+btnReabrir.Size = UDim2.new(0, 125, 0, 36); btnReabrir.Position = UDim2.new(0, 16, 0.5, -18)
+btnReabrir.BackgroundColor3 = Color3.fromRGB(22, 10, 10); btnReabrir.Text = "ETERNAL MRL"
+btnReabrir.TextColor3 = Color3.fromRGB(215, 45, 45); btnReabrir.TextSize = 12
+btnReabrir.Font = Enum.Font.GothamBlack; btnReabrir.Visible = false; btnReabrir.BorderSizePixel = 0
+Instance.new("UICorner", btnReabrir).CornerRadius = UDim.new(0, 6)
+local reabrirStroke = Instance.new("UIStroke", btnReabrir)
+reabrirStroke.Color = Color3.fromRGB(185, 35, 35); reabrirStroke.Thickness = 1.2
+
+btnMinimizar.MouseButton1Click:Connect(function() mainFrame.Visible = false; btnReabrir.Visible = true end)
+btnReabrir.MouseButton1Click:Connect(function() mainFrame.Visible = true; btnReabrir.Visible = false end)
+
+local sideBar = Instance.new("Frame", mainFrame)
+sideBar.Size = UDim2.new(0, 130, 0, 300); sideBar.Position = UDim2.new(0, 14, 0, 54)
+sideBar.BackgroundTransparency = 1
+local sideLayout = Instance.new("UIListLayout", sideBar)
+sideLayout.Padding = UDim.new(0, 6); sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local contentPanel = Instance.new("Frame", mainFrame)
+contentPanel.Size = UDim2.new(0, 314, 0, 300); contentPanel.Position = UDim2.new(0, 152, 0, 54)
+contentPanel.BackgroundTransparency = 1; contentPanel.ClipsDescendants = true
+
+local function criarBotaoLateral(texto, ordem, ativoInicial)
+    local btn = Instance.new("TextButton", sideBar)
+    btn.LayoutOrder = ordem; btn.Size = UDim2.new(1, 0, 0, 28)
+    btn.BackgroundColor3 = ativoInicial and Color3.fromRGB(52, 16, 16) or Color3.fromRGB(32, 12, 12)
+    btn.BackgroundTransparency = 0.15; btn.Text = texto
+    btn.TextColor3 = ativoInicial and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(205, 195, 195)
+    btn.TextSize = 12; btn.Font = Enum.Font.GothamSemibold; btn.BorderSizePixel = 0
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    return btn
+end
+
+local abaSeguir = criarBotaoLateral("Seguir Bola", 1, true)
+local abaSilent = criarBotaoLateral("Silent Aim", 2, false)
+local abaSkybox = criarBotaoLateral("Skybox Galaxy", 3, false)
+local abaAvatar = criarBotaoLateral("Avatar", 4, false)
+local abaReach  = criarBotaoLateral("Reach", 5, false)
+local abaInfo   = criarBotaoLateral("Info", 6, false)
+
+local function page(ordem, visivel)
+    local f = Instance.new("Frame", contentPanel)
+    f.Size = UDim2.new(1, 0, 1, 0); f.Position = UDim2.new(0, 0, 0, 0)
+    f.BackgroundTransparency = 1; f.Visible = visivel
+    local l = Instance.new("UIListLayout", f); l.Padding = UDim.new(0, 7); l.SortOrder = Enum.SortOrder.LayoutOrder
+    return f
+end
+
+local pageSeguir = page(1, true)
+local pageSilent = page(2, false)
+local pageSkybox = page(3, false)
+local pageAvatar = page(4, false)
+local pageReach  = page(5, false)
+local pageInfo   = page(6, false)
+
+local function alternarAba(qual)
+    pageSeguir.Visible = (qual == "seguir")
+    pageSilent.Visible = (qual == "silent")
+    pageSkybox.Visible = (qual == "skybox")
+    pageAvatar.Visible = (qual == "avatar")
+    pageReach.Visible  = (qual == "reach")
+    pageInfo.Visible   = (qual == "info")
+    local mapa = {
+        seguir = { on = abaSeguir, off = {abaSilent, abaSkybox, abaAvatar, abaReach, abaInfo} },
+        silent = { on = abaSilent, off = {abaSeguir, abaSkybox, abaAvatar, abaReach, abaInfo} },
+        skybox = { on = abaSkybox, off = {abaSeguir, abaSilent, abaAvatar, abaReach, abaInfo} },
+        avatar = { on = abaAvatar, off = {abaSeguir, abaSilent, abaSkybox, abaReach, abaInfo} },
+        reach  = { on = abaReach,  off = {abaSeguir, abaSilent, abaSkybox, abaAvatar, abaInfo} },
+        info   = { on = abaInfo,   off = {abaSeguir, abaSilent, abaSkybox, abaAvatar, abaReach} },
+    }
+    local m = mapa[qual]
+    m.on.BackgroundColor3 = Color3.fromRGB(52, 16, 16); m.on.TextColor3 = Color3.fromRGB(255, 255, 255)
+    for _, b in ipairs(m.off) do b.BackgroundColor3 = Color3.fromRGB(32, 12, 12); b.TextColor3 = Color3.fromRGB(205, 195, 195) end
+end
+abaSeguir.MouseButton1Click:Connect(function() alternarAba("seguir") end)
+abaSilent.MouseButton1Click:Connect(function() alternarAba("silent") end)
+abaSkybox.MouseButton1Click:Connect(function() alternarAba("skybox") end)
+abaAvatar.MouseButton1Click:Connect(function() alternarAba("avatar") end)
+abaReach.MouseButton1Click:Connect(function() alternarAba("reach") end)
+abaInfo.MouseButton1Click:Connect(function() alternarAba("info") end)
+
+local function criarLinhaCard(parent, ordem, altura)
+    local card = Instance.new("Frame", parent)
+    card.LayoutOrder = ordem; card.Size = UDim2.new(1, 0, 0, altura or 34)
+    card.BackgroundColor3 = Color3.fromRGB(30, 12, 12); card.BackgroundTransparency = 0.15; card.BorderSizePixel = 0
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 5)
+    return card
+end
+
+-- ==========================================
+-- LÓGICA DE SEGUIR BOLA
+-- ==========================================
+local btnToggleSeguir
+local lblStatusBola
+
+local function pararSeg()
+    estado.ativo = false
+    estado.bolaAtual = nil
+    if estado.conexao then estado.conexao:Disconnect(); estado.conexao = nil end
+
+    if btnToggleSeguir then
+        btnToggleSeguir.Text = "Seguir Bola: OFF"
+        btnToggleSeguir.TextColor3 = Color3.fromRGB(235, 90, 90)
+    end
+
+    local char = player.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and hrp then hum:MoveTo(hrp.Position) end
+end
+
+local function startSeg()
+    if estado.conexao then estado.conexao:Disconnect(); estado.conexao = nil end
+    estado.ativo = true
+
+    if btnToggleSeguir then
+        btnToggleSeguir.Text = "Seguir Bola: ON"
+        btnToggleSeguir.TextColor3 = Color3.fromRGB(95, 235, 120)
+    end
+
+    local bola = acharBola()
+    estado.bolaAtual = bola
+    estado.ultimaBusca = tick()
+
+    if not bola then
+        toast("Nenhuma bola REAL encontrada.", Color3.fromRGB(255, 110, 110))
+        if lblStatusBola then lblStatusBola.Text = "Bola: Nenhuma encontrada" end
+        return
+    end
+
+    if lblStatusBola then lblStatusBola.Text = "Bola: " .. bola.Name .. " (" .. bola.Parent.Name .. ")" end
+    toast("Seguindo: " .. bola.Name, Color3.fromRGB(110, 235, 130))
+
+    estado.conexao = RunService.Heartbeat:Connect(function(dt)
+        if not estado.ativo then return end
+        local char = player.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then return end
+
+        local tempoAtual = tick()
+        if not estado.bolaAtual or not estado.bolaAtual.Parent or not estado.bolaAtual:IsDescendantOf(Workspace) then
+            estado.bolaAtual = acharBola()
+            estado.ultimaBusca = tempoAtual
+        elseif tempoAtual - estado.ultimaBusca > 2 then
+            estado.bolaAtual = acharBola()
+            estado.ultimaBusca = tempoAtual
+        end
+
+        local bola = estado.bolaAtual
+        if not bola then return end
+
+        local alvoPos = bola.Position
+        local plano   = Vector3.new(alvoPos.X, hrp.Position.Y, alvoPos.Z)
+        local delta   = plano - hrp.Position
+        local dist    = delta.Magnitude
+
+        if estado.usarCFrame then
+            if dist > estado.distancia and dist > 0.01 then
+                local dir   = delta.Unit
+                local passo = math.min(PASSO_CFRAME * dt, dist - estado.distancia)
+                local novaPos = hrp.Position + dir * passo
+                local olharPara = Vector3.new(alvoPos.X, novaPos.Y, alvoPos.Z)
+                hrp.CFrame = CFrame.lookAt(novaPos, olharPara)
+            end
+        else
+            if dist > estado.distancia then
+                hum:MoveTo(alvoPos)
+            else
+                hum:MoveTo(hrp.Position)
+            end
+        end
+    end)
+end
+
+local cardToggle = criarLinhaCard(pageSeguir, 1, 36)
+btnToggleSeguir = Instance.new("TextButton", cardToggle)
+btnToggleSeguir.Size = UDim2.new(1, 0, 1, 0); btnToggleSeguir.BackgroundTransparency = 1
+btnToggleSeguir.Text = "Seguir Bola: OFF"; btnToggleSeguir.TextColor3 = Color3.fromRGB(235, 90, 90)
+btnToggleSeguir.TextSize = 13; btnToggleSeguir.Font = Enum.Font.GothamBold
+btnToggleSeguir.MouseButton1Click:Connect(function()
+    if estado.ativo then pararSeg() else startSeg() end
+end)
+
+local cardNome = criarLinhaCard(pageSeguir, 2, 36)
+local lblNome = Instance.new("TextLabel", cardNome)
+lblNome.Size = UDim2.new(0, 110, 1, 0); lblNome.Position = UDim2.new(0, 10, 0, 0)
+lblNome.BackgroundTransparency = 1; lblNome.Text = "Nome da bola:"
+lblNome.TextColor3 = Color3.fromRGB(220, 220, 220); lblNome.TextSize = 12
+lblNome.Font = Enum.Font.GothamSemibold; lblNome.TextXAlignment = Enum.TextXAlignment.Left
+
+local boxNome = Instance.new("TextBox", cardNome)
+boxNome.Size = UDim2.new(0, 164, 0, 24); boxNome.Position = UDim2.new(1, -172, 0.5, -12)
+boxNome.BackgroundColor3 = Color3.fromRGB(18, 8, 8); boxNome.Text = "Nativo"
+boxNome.TextColor3 = Color3.fromRGB(255, 255, 255); boxNome.TextSize = 12
+boxNome.Font = Enum.Font.Gotham; boxNome.ClearTextOnFocus = false
+Instance.new("UICorner", boxNome).CornerRadius = UDim.new(0, 4)
+boxNome.FocusLost:Connect(function()
+    local limpo = boxNome.Text:match("^%s*(.-)%s*$")
+    estado.nomeBola = (limpo ~= "" and limpo) or "Nativo"
+    boxNome.Text = estado.nomeBola
+    if estado.ativo then startSeg() end
+end)
+
+local cardDist = criarLinhaCard(pageSeguir, 3, 36)
+local lblDist = Instance.new("TextLabel", cardDist)
+lblDist.Size = UDim2.new(0, 170, 1, 0); lblDist.Position = UDim2.new(0, 10, 0, 0)
+lblDist.BackgroundTransparency = 1; lblDist.Text = "Distância: " .. estado.distancia .. " studs"
+lblDist.TextColor3 = Color3.fromRGB(220, 220, 220); lblDist.TextSize = 12
+lblDist.Font = Enum.Font.GothamSemibold; lblDist.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnMenos = Instance.new("TextButton", cardDist)
+btnMenos.Size = UDim2.new(0, 28, 0, 24); btnMenos.Position = UDim2.new(1, -66, 0.5, -12)
+btnMenos.BackgroundColor3 = Color3.fromRGB(55, 18, 18); btnMenos.Text = "-"
+btnMenos.TextColor3 = Color3.fromRGB(255, 255, 255); btnMenos.TextSize = 15; btnMenos.Font = Enum.Font.GothamBold
+Instance.new("UICorner", btnMenos).CornerRadius = UDim.new(0, 4)
+
+local btnMais = Instance.new("TextButton", cardDist)
+btnMais.Size = UDim2.new(0, 28, 0, 24); btnMais.Position = UDim2.new(1, -34, 0.5, -12)
+btnMais.BackgroundColor3 = Color3.fromRGB(55, 18, 18); btnMais.Text = "+"
+btnMais.TextColor3 = Color3.fromRGB(255, 255, 255); btnMais.TextSize = 15; btnMais.Font = Enum.Font.GothamBold
+Instance.new("UICorner", btnMais).CornerRadius = UDim.new(0, 4)
+
+btnMenos.MouseButton1Click:Connect(function()
+    estado.distancia = math.max(2, estado.distancia - 1)
+    lblDist.Text = "Distância: " .. estado.distancia .. " studs"
+end)
+btnMais.MouseButton1Click:Connect(function()
+    estado.distancia = math.min(20, estado.distancia + 1)
+    lblDist.Text = "Distância: " .. estado.distancia .. " studs"
+end)
+
+local cardCFrame = criarLinhaCard(pageSeguir, 4, 36)
+local btnCFrame = Instance.new("TextButton", cardCFrame)
+btnCFrame.Size = UDim2.new(1, 0, 1, 0); btnCFrame.BackgroundTransparency = 1
+btnCFrame.Text = "Modo CFrame: OFF"; btnCFrame.TextColor3 = Color3.fromRGB(220, 220, 220)
+btnCFrame.TextSize = 12; btnCFrame.Font = Enum.Font.GothamSemibold
+btnCFrame.MouseButton1Click:Connect(function()
+    estado.usarCFrame = not estado.usarCFrame
+    btnCFrame.Text = estado.usarCFrame and "Modo CFrame: ON" or "Modo CFrame: OFF"
+    btnCFrame.TextColor3 = estado.usarCFrame and Color3.fromRGB(95, 235, 120) or Color3.fromRGB(220, 220, 220)
+end)
+
+local cardTestar = criarLinhaCard(pageSeguir, 5, 36)
+local btnTestar = Instance.new("TextButton", cardTestar)
+btnTestar.Size = UDim2.new(1, 0, 1, 0); btnTestar.BackgroundTransparency = 1
+btnTestar.Text = "Testar bola mais próxima"; btnTestar.TextColor3 = Color3.fromRGB(245, 245, 245)
+btnTestar.TextSize = 12; btnTestar.Font = Enum.Font.GothamBold
+btnTestar.MouseButton1Click:Connect(function()
+    local b = acharBola()
+    if b then
+        lblStatusBola.Text = "Bola: " .. b:GetFullName()
+        toast("Achei: " .. b:GetFullName(), Color3.fromRGB(110, 235, 130))
+    else
+        lblStatusBola.Text = "Bola: Nenhuma encontrada"
+        toast("Nenhuma bola encontrada.", Color3.fromRGB(255, 110, 110))
+    end
+end)
+
+-- ==========================================
+-- LÓGICA AVATAR (UI)
+-- ==========================================
+local cardAva1 = criarLinhaCard(pageAvatar, 1, 36)
+local boxAva = Instance.new("TextBox", cardAva1)
+boxAva.Size = UDim2.new(1, -20, 0, 24); boxAva.Position = UDim2.new(0, 10, 0.5, -12)
+boxAva.BackgroundColor3 = Color3.fromRGB(18, 8, 8)
+boxAva.PlaceholderText = "Nome do jogador para copiar..."
+boxAva.Text = ""; boxAva.TextColor3 = Color3.fromRGB(255, 255, 255); boxAva.TextSize = 12
+boxAva.Font = Enum.Font.Gotham; boxAva.ClearTextOnFocus = false
+Instance.new("UICorner", boxAva).CornerRadius = UDim.new(0, 4)
+
+local cardAva2 = criarLinhaCard(pageAvatar, 2, 36)
+local btnCopiarAva = Instance.new("TextButton", cardAva2)
+btnCopiarAva.Size = UDim2.new(1, 0, 1, 0); btnCopiarAva.BackgroundTransparency = 1
+btnCopiarAva.Text = "Copiar Avatar"; btnCopiarAva.TextColor3 = Color3.fromRGB(95, 235, 120)
+btnCopiarAva.TextSize = 13; btnCopiarAva.Font = Enum.Font.GothamBold
+btnCopiarAva.MouseButton1Click:Connect(function()
+    local nome = boxAva.Text:match("^%s*(.-)%s*$")
+    if nome ~= "" then
+        ava.sync(nome)
+        toast("Copiando avatar de: " .. nome, Color3.fromRGB(110, 235, 130))
+    else
+        toast("Digite um nome primeiro.", Color3.fromRGB(255, 200, 80))
+    end
+end)
+
+local cardAva3 = criarLinhaCard(pageAvatar, 3, 36)
+local btnResetAva = Instance.new("TextButton", cardAva3)
+btnResetAva.Size = UDim2.new(1, 0, 1, 0); btnResetAva.BackgroundTransparency = 1
+btnResetAva.Text = "Restaurar Meu Avatar"; btnResetAva.TextColor3 = Color3.fromRGB(235, 90, 90)
+btnResetAva.TextSize = 13; btnResetAva.Font = Enum.Font.GothamBold
+btnResetAva.MouseButton1Click:Connect(function()
+    ava.sync("")
+    boxAva.Text = ""
+    toast("Avatar restaurado.", Color3.fromRGB(110, 235, 130))
+end)
+
+-- ==========================================
+-- REACH (LOADSTRING)
+-- ==========================================
+local cardReach = criarLinhaCard(pageReach, 1, 36)
+local btnReach = Instance.new("TextButton", cardReach)
+btnReach.Size = UDim2.new(1, 0, 1, 0); btnReach.BackgroundTransparency = 1
+btnReach.Text = "Ativar Reach (Helixia)"; btnReach.TextColor3 = Color3.fromRGB(245, 245, 245)
+btnReach.TextSize = 13; btnReach.Font = Enum.Font.GothamBold
+btnReach.MouseButton1Click:Connect(function()
+    toast("Injetando Reach...", Color3.fromRGB(255, 200, 80))
+    local ok, err = pcall(function()
+        loadstring(game:HttpGet("https://scriptblox.com/raw/Universal-Script-Helixia-Universal-Soccer-Reach-111249"))()
+    end)
+    if ok then
+        toast("Reach injetado com sucesso!", Color3.fromRGB(110, 235, 130))
+    else
+        toast("Falha ao injetar Reach.", Color3.fromRGB(255, 110, 110))
+        warn("Erro Reach: " .. tostring(err))
+    end
+end)
+
+local cardReachInfo = criarLinhaCard(pageReach, 2, 40)
+local lblReachInfo = Instance.new("TextLabel", cardReachInfo)
+lblReachInfo.Size = UDim2.new(1, -16, 1, 0); lblReachInfo.Position = UDim2.new(0, 8, 0, 0)
+lblReachInfo.BackgroundTransparency = 1
+lblReachInfo.Text = "Puxa o script de Reach do ScriptBlox. O Seguir Bola ignora a bola falsa do Reach."
+lblReachInfo.TextColor3 = Color3.fromRGB(175, 175, 175); lblReachInfo.TextSize = 11
+lblReachInfo.Font = Enum.Font.Gotham; lblReachInfo.TextWrapped = true
+
+-- ==========================================
+-- INFORMAÇÕES
+-- ==========================================
+local cardInfo = criarLinhaCard(pageInfo, 1, 80)
+lblStatusBola = Instance.new("TextLabel", cardInfo)
+lblStatusBola.Size = UDim2.new(1, -16, 1, 0); lblStatusBola.Position = UDim2.new(0, 8, 0, 0)
+lblStatusBola.BackgroundTransparency = 1; lblStatusBola.Text = "Bola: Aguardando teste ou ativação..."
+lblStatusBola.TextColor3 = Color3.fromRGB(225, 225, 225); lblStatusBola.TextSize = 12
+lblStatusBola.Font = Enum.Font.Gotham; lblStatusBola.TextWrapped = true
+
+-- ==========================================
+-- SILENT AIM
+-- ==========================================
+local btnSilentToggle, lblGolStatus
+
+local function capturarGolManual()
+    local char = player.Character; local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then toast("Personagem não encontrado.", Color3.fromRGB(255, 110, 110)); return end
+    local olhar = hrp.CFrame.LookVector
+    local alvo = hrp.Position + Vector3.new(olhar.X, 0, olhar.Z).Unit * 45
+    estado.golPos = Vector3.new(alvo.X, hrp.Position.Y + 2, alvo.Z)
+    if lblGolStatus then lblGolStatus.Text = string.format("Gol: (%.1f, %.1f, %.1f)", estado.golPos.X, estado.golPos.Y, estado.golPos.Z) end
+    toast("Gol guardado.", Color3.fromRGB(110, 235, 130))
+end
+
+local function capturarGolAuto()
+    local p = aGol()
+    if not p then toast("Não achei gol automático.", Color3.fromRGB(255, 200, 80)); return end
+    estado.golPos = p.Position + Vector3.new(0, 1, 0)
+    if lblGolStatus then lblGolStatus.Text = "Gol auto: " .. p.Name end
+    toast("Gol automático: " .. p.Name, Color3.fromRGB(110, 235, 130))
+end
+
+local function pararSilent()
+    estado.silentAtivo = false
+    if estado.conexaoSilent then estado.conexaoSilent:Disconnect(); estado.conexaoSilent = nil end
+    if btnSilentToggle then btnSilentToggle.Text = "Silent Aim: OFF"; btnSilentToggle.TextColor3 = Color3.fromRGB(235, 90, 90) end
+end
+
+local function iniciarSilent()
+    if not estado.golPos then toast("Guarde o gol primeiro.", Color3.fromRGB(255, 200, 80)); return end
+    if estado.conexaoSilent then estado.conexaoSilent:Disconnect() end
+    estado.silentAtivo = true
+    btnSilentToggle.Text = "Silent Aim: ON"; btnSilentToggle.TextColor3 = Color3.fromRGB(95, 235, 120)
+    toast("Silent Aim ativo.", Color3.fromRGB(110, 235, 130))
+    estado.conexaoSilent = RunService.Stepped:Connect(function(_, dt)
+        if not estado.silentAtivo or not estado.golPos then return end
+        local bola = estado.bolaAtual or acharBola()
+        if not bola or not bola.Parent then bola = acharBola(); estado.bolaAtual = bola; if not bola then return end end
+        local ok, owner = pcall(function() return bola:GetNetworkOwner() end)
+        if not ok or owner ~= player then return end
+        local posBola = bola.Position; local posGol = estado.golPos
+        local delta = posGol - posBola; local dist = delta.Magnitude
+        if dist < 3 then return end
+        local dirDesejada = delta.Unit
+        local lateral = Vector3.new(-delta.Z, 0, delta.X)
+        if lateral.Magnitude > 0.001 then lateral = lateral.Unit else lateral = Vector3.new(1, 0, 0) end
+        local progresso = math.clamp(1 - dist / 45, 0, 1)
+        local curva = math.sin(progresso * math.pi) * estado.forcaCurva * 3.0
+        local lado = ((posBola - posGol):Dot(lateral) >= 0) and 1 or -1
+        curva = curva * lado
+        local direcaoFinal = (dirDesejada + lateral * curva).Unit
+        local elev = math.min(dist * 0.35, estado.elevacao)
+        local vel = direcaoFinal * estado.velocidade + Vector3.new(0, elev, 0)
+        pcall(function() bola.AssemblyLinearVelocity = vel end)
+        pcall(function() bola.AssemblyAngularVelocity = lateral * 8 end)
+    end)
+end
+
+local cardS1 = criarLinhaCard(pageSilent, 1, 36)
+btnSilentToggle = Instance.new("TextButton", cardS1)
+btnSilentToggle.Size = UDim2.new(1, 0, 1, 0); btnSilentToggle.BackgroundTransparency = 1
+btnSilentToggle.Text = "Silent Aim: OFF"; btnSilentToggle.TextColor3 = Color3.fromRGB(235, 90, 90)
+btnSilentToggle.TextSize = 13; btnSilentToggle.Font = Enum.Font.GothamBold
+btnSilentToggle.MouseButton1Click:Connect(function() if estado.silentAtivo then pararSilent() else iniciarSilent() end end)
+
+local cardS2 = criarLinhaCard(pageSilent, 2, 36)
+local btnGolM = Instance.new("TextButton", cardS2)
+btnGolM.Size = UDim2.new(1, 0, 1, 0); btnGolM.BackgroundTransparency = 1
+btnGolM.Text = "Guardar gol manual (olhe pro gol)"; btnGolM.TextColor3 = Color3.fromRGB(245, 245, 245)
+btnGolM.TextSize = 12; btnGolM.Font = Enum.Font.GothamBold
+btnGolM.MouseButton1Click:Connect(capturarGolManual)
+
+local cardS3 = criarLinhaCard(pageSilent, 3, 36)
+local btnGolA = Instance.new("TextButton", cardS3)
+btnGolA.Size = UDim2.new(1, 0, 1, 0); btnGolA.BackgroundTransparency = 1
+btnGolA.Text = "Detectar gol automático"; btnGolA.TextColor3 = Color3.fromRGB(245, 245, 245)
+btnGolA.TextSize = 12; btnGolA.Font = Enum.Font.GothamBold
+btnGolA.MouseButton1Click:Connect(capturarGolAuto)
+
+local cardS4 = criarLinhaCard(pageSilent, 4, 40)
+lblGolStatus = Instance.new("TextLabel", cardS4)
+lblGolStatus.Size = UDim2.new(1, -16, 1, 0); lblGolStatus.Position = UDim2.new(0, 8, 0, 0)
+lblGolStatus.BackgroundTransparency = 1; lblGolStatus.Text = "Gol: não guardado"
+lblGolStatus.TextColor3 = Color3.fromRGB(225, 225, 225); lblGolStatus.TextSize = 12
+lblGolStatus.Font = Enum.Font.Gotham; lblGolStatus.TextWrapped = true
+
+-- ==========================================
+-- SKYBOX
+-- ==========================================
+local presets = {
+    {nome="Galaxia 01",id="159454299"},
+    {nome="Galaxia 02",id="191443320"},
+    {nome="Galaxia 03",id="1445289566"},
+    {nome="Nebulosa",id="5411421374"},
+    {nome="Cloudy",id="6064348938"},
+    {nome="Anime (op)",id="92363876322534"},
+}
+local skyAlvo=nil; local skyAtual=nil; local atmoOrig=nil; local cloudsOrig={}
+
+local function guardarOrig()
+    for _,v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("Atmosphere") and not atmoOrig then atmoOrig=v
+        elseif v:IsA("Clouds") then table.insert(cloudsOrig,v) end
+    end
+end
+
+local function limpar()
+    for _,v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("Sky") and v.Name~="EternalSkybox" then v.Enabled=false end
+        if v:IsA("Atmosphere") and v.Name~="EternalAtmo" then v.Parent=nil end
+        if v:IsA("Clouds") then v.Parent=nil end
+    end
+end
+
+local function forcar()
+    if not skyAlvo then return end
+    if skyAtual and skyAtual.Parent then skyAtual:Destroy() end
+    limpar()
+    local s=Instance.new("Sky")
+    s.Name="EternalSkybox"; s.SkyboxBk=skyAlvo; s.SkyboxDn=skyAlvo; s.SkyboxFt=skyAlvo
+    s.SkyboxLf=skyAlvo; s.SkyboxRt=skyAlvo; s.SkyboxUp=skyAlvo
+    s.Parent=Lighting; skyAtual=s
+end
+
+local function aplicar(id) guardarOrig(); skyAlvo=id; forcar() end
+local function remover()
+    skyAlvo=nil
+    if skyAtual and skyAtual.Parent then skyAtual:Destroy() end
+    skyAtual=nil
+    if atmoOrig and not atmoOrig.Parent then atmoOrig.Parent=Lighting end
+    for _,c in ipairs(cloudsOrig) do if c and not c.Parent then c.Parent=Lighting end end
+    for _,v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("Sky") and v.Name~="EternalSkybox" then v.Enabled=true end
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    if not skyAlvo then return end
+    if not skyAtual or not skyAtual.Parent or skyAtual.SkyboxBk~=skyAlvo then forcar() end
+end)
+Lighting.ChildAdded:Connect(function(c)
+    if not skyAlvo then return end
+    if c:IsA("Sky") and c.Name~="EternalSkybox" then c.Enabled=false end
+    if c:IsA("Atmosphere") and c.Name~="EternalAtmo" then c.Parent=nil end
+    if c:IsA("Clouds") then c.Parent=nil end
+end)
+
+local cardK1 = criarLinhaCard(pageSkybox, 1, 36)
+local lblK = Instance.new("TextLabel", cardK1)
+lblK.Size = UDim2.new(0, 80, 1, 0); lblK.Position = UDim2.new(0, 10, 0, 0)
+lblK.BackgroundTransparency = 1; lblK.Text = "Sky ID:"
+lblK.TextColor3 = Color3.fromRGB(220, 220, 220); lblK.TextSize = 12
+lblK.Font = Enum.Font.GothamSemibold; lblK.TextXAlignment = Enum.TextXAlignment.Left
+
+local boxK = Instance.new("TextBox", cardK1)
+boxK.Size = UDim2.new(0, 160, 0, 24); boxK.Position = UDim2.new(1, -168, 0.5, -12)
+boxK.BackgroundColor3 = Color3.fromRGB(18, 8, 8); boxK.Text = "159454299"
+boxK.TextColor3 = Color3.fromRGB(255, 255, 255); boxK.TextSize = 11
+boxK.Font = Enum.Font.Gotham; boxK.ClearTextOnFocus = false
+Instance.new("UICorner", boxK).CornerRadius = UDim.new(0, 4)
+
+local bApl = Instance.new("TextButton", pageSkybox)
+bApl.LayoutOrder = 2; bApl.Size = UDim2.new(1, 0, 0, 34)
+bApl.BackgroundColor3 = Color3.fromRGB(30, 12, 12); bApl.Text = "Aplicar Sky ID"
+bApl.TextColor3 = Color3.fromRGB(245, 245, 245); bApl.TextSize = 12
+bApl.Font = Enum.Font.GothamBold; bApl.BorderSizePixel = 0
+Instance.new("UICorner", bApl).CornerRadius = UDim.new(0, 5)
+bApl.MouseButton1Click:Connect(function()
+    local id = boxK.Text:match("^%s*(.-)%s*$")
+    if id == "" then toast("Sky ID vazio.", Color3.fromRGB(255, 200, 80)); return end
+    if id:find("rbxassetid://") == nil then id = "rbxassetid://" .. id end
+    aplicar(id); toast("Skybox aplicada.", Color3.fromRGB(110, 235, 130))
+end)
+
+for i, p in ipairs(presets) do
+    local c = criarLinhaCard(pageSkybox, 2 + i, 36)
+    local b = Instance.new("TextButton", c)
+    b.Size = UDim2.new(1, 0, 1, 0); b.BackgroundTransparency = 1
+    b.Text = p.nome; b.TextColor3 = Color3.fromRGB(245, 245, 245)
+    b.TextSize = 12; b.Font = Enum.Font.GothamBold
+    b.MouseButton1Click:Connect(function()
+        aplicar("rbxassetid://" .. p.id)
+        toast("Skybox: " .. p.nome, Color3.fromRGB(110, 235, 130))
+    end)
+end
+
+local kR = criarLinhaCard(pageSkybox, 2 + #presets + 1, 36)
+local bRm = Instance.new("TextButton", kR)
+bRm.Size = UDim2.new(1, 0, 1, 0); bRm.BackgroundTransparency = 1
+bRm.Text = "Remover Skybox"; bRm.TextColor3 = Color3.fromRGB(235, 90, 90)
+bRm.TextSize = 12; bRm.Font = Enum.Font.GothamBold
+bRm.MouseButton1Click:Connect(function() remover(); toast("Skybox removida.", Color3.fromRGB(255, 200, 80)) end)
+
+-- ==========================================
+-- INICIALIZAÇÃO AUTOMÁTICA
+-- ==========================================
+task.spawn(function()
+    task.wait(1.5)
+    if not estado.ativo then 
+        startSeg() 
+    end
+end)
